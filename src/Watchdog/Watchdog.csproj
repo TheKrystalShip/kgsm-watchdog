@@ -23,7 +23,7 @@
 
     <RootNamespace>TheKrystalShip.KGSM.Watchdog</RootNamespace>
     <AssemblyName>kgsm-watchdog</AssemblyName>
-    <Version>2.1.0</Version>
+    <Version>2.1.1</Version>
 
     <!-- The source-generated [LibraryImport] p/invokes (mkfifo/open/write/setres*uid)
          emit unsafe marshalling stubs; no hand-written unsafe code in the project. -->
@@ -89,7 +89,7 @@
     <!-- The engine core reads each instance's spawn config, derived layout and resolved launch
          arguments in-process; the watchdog never changes engine state through it. The Journal package
          is the event journal's writer and its event vocabulary. -->
-    <PackageReference Include="TheKrystalShip.KGSM.Engine" Version="4.1.0" />
+    <PackageReference Include="TheKrystalShip.KGSM.Engine" Version="4.3.0" />
     <PackageReference Include="TheKrystalShip.KGSM.Journal" Version="3.2.0" />
     <PackageReference Include="TheKrystalShip.KGSM.Firewall.Contracts" Version="1.6.0" />
   </ItemGroup>

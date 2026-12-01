@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "component": "watchdog",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "actions": [
     {
       "id": "config.read",

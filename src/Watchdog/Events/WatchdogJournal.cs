@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using TheKrystalShip.KGSM.Core.Interfaces;
 using TheKrystalShip.KGSM.Core.Models;
+using TheKrystalShip.KGSM.Engine.Journal;
 using TheKrystalShip.KGSM.Events;
 using TheKrystalShip.KGSM.Services;
 
@@ -53,14 +54,26 @@ public sealed class WatchdogJournal(IEventJournalWriter writer, ILogger<Watchdog
     /// </remarks>
     public static readonly string ActorWatchdog = JournalProducer.SystemActorFor(ProducerId);
 
+    private readonly AsyncLocal<(string? Conversation, bool? Attended)> _run = new();
+
+    /// <summary>The assistant conversation of the request being recorded; the writer keeps it only beside origin <c>assistant</c>.</summary>
+    protected override string? CurrentConversation => _run.Value.Conversation;
+
+    /// <summary>Whether a person attended the assistant run of the request being recorded.</summary>
+    protected override bool? CurrentAttended => _run.Value.Attended;
+
     /// <summary>
     /// An event whose whole payload is the instance it is about — started, restarted, ready.
     /// </summary>
     /// <param name="eventType">The event type, dash- or underscore-separated.</param>
     /// <param name="instanceName">The instance the event is about.</param>
-    /// <param name="actor">Who to attribute it to. Defaults to this daemon.</param>
-    public void Instance(string eventType, string instanceName, string? actor = null)
-        => Write(eventType, instanceName, actor, w => w.WriteString("InstanceName", instanceName));
+    /// <param name="caller">
+    /// Who asked for the action the event describes: its actor, origin and, for an assistant's run, its
+    /// conversation and attendance. A request that names nobody is this daemon's own, and the line is
+    /// attributed to it.
+    /// </param>
+    public void Instance(string eventType, string instanceName, Provenance caller = default)
+        => Write(eventType, instanceName, caller, w => w.WriteString("InstanceName", instanceName));
 
     /// <summary>
     /// A crash or a give-up: how the run ended, and how many attempts preceded it.
@@ -73,7 +86,7 @@ public sealed class WatchdogJournal(IEventJournalWriter writer, ILogger<Watchdog
     /// </param>
     /// <param name="restarts">The consecutive-failure streak at the moment the run ended.</param>
     public void Supervision(string eventType, string instanceName, int? exitCode, int restarts)
-        => Write(eventType, instanceName, actor: null, w =>
+        => Write(eventType, instanceName, default, w =>
         {
             w.WriteString("InstanceName", instanceName);
             w.WriteString("ExitCode", exitCode is int code ? code.ToString(CultureInfo.InvariantCulture) : "unknown");
@@ -95,7 +108,7 @@ public sealed class WatchdogJournal(IEventJournalWriter writer, ILogger<Watchdog
     /// trail would carry a transition that did not happen.
     /// </param>
     public void Ports(string eventType, string instanceName, IReadOnlyList<PortMapping> ports)
-        => Write(eventType, instanceName, actor: null, w =>
+        => Write(eventType, instanceName, default, w =>
         {
             w.WriteString("InstanceName", instanceName);
             w.WriteStartArray("Ports");
@@ -136,7 +149,7 @@ public sealed class WatchdogJournal(IEventJournalWriter writer, ILogger<Watchdog
         string? playerAddr,
         string sessionKey,
         string? reason)
-        => Write(eventType, instanceName, actor: null, w =>
+        => Write(eventType, instanceName, default, w =>
         {
             w.WriteString("InstanceName", instanceName);
             WriteNullable(w, "PlayerId", playerId);
@@ -158,7 +171,7 @@ public sealed class WatchdogJournal(IEventJournalWriter writer, ILogger<Watchdog
     /// is logged rather than thrown. This adds the one thing it cannot know: which instance the line
     /// was about, which is what makes the debug trail readable when several are moving at once.
     /// </remarks>
-    private void Write(string eventType, string instanceName, string? actor, Action<Utf8JsonWriter> data)
+    private void Write(string eventType, string instanceName, Provenance caller, Action<Utf8JsonWriter> data)
     {
         // Parsed here rather than declared as a constant, because several of these names arrive from a
         // parser reading a container's own output — the one place in this daemon where the name is not
@@ -183,7 +196,10 @@ public sealed class WatchdogJournal(IEventJournalWriter writer, ILogger<Watchdog
         EventSeverity? severity = descriptor.Known ? descriptor.Severity : null;
         EventOutcome? outcome = descriptor.Known ? descriptor.Outcome : null;
 
-        if (Record(name, data, actor, severity: severity, outcome: outcome))
+        // The assistant's run rides through the base's per-record reads of CurrentConversation and
+        // CurrentAttended; the ambient value belongs to this call's flow alone.
+        _run.Value = (caller.Conversation, caller.Attended);
+        if (Record(name, data, caller.Actor, caller.Origin, severity, outcome))
             logger.LogDebug("recorded {Event} for {Instance}", name.Value, instanceName);
     }
 }

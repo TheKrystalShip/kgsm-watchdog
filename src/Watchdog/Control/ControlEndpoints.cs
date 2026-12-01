@@ -2,6 +2,7 @@ using System.Reflection;
 using System.Text.Json;
 using TheKrystalShip.KGSM.Core.Interfaces;
 using TheKrystalShip.KGSM.Core.Models;
+using TheKrystalShip.KGSM.Engine.Journal;
 using TheKrystalShip.KGSM.Watchdog.Cgroup;
 using TheKrystalShip.KGSM.Watchdog.Model;
 using TheKrystalShip.KGSM.Watchdog.Supervision;
@@ -46,6 +47,16 @@ internal static class ControlEndpoints
     internal static bool IsTrue(string? flag) =>
         flag is "1" or "true" or "TRUE" or "True" or "yes" or "on";
 
+    /// <summary>
+    /// The provenance a request names, normalised as the envelope requires
+    /// (<c>reference/event-envelope.md</c>): an actor that is not <c>provider:name</c>, an origin outside the
+    /// closed set and a conversation that is not a plain token are dropped, the conversation and attendance
+    /// are kept only beside origin <c>assistant</c>, and an attendance is <c>true</c> or <c>false</c>.
+    /// A request that names nothing normalises to none, which is this daemon's own.
+    /// </summary>
+    internal static Provenance Caller(string? actor, string? origin, string? conversation, string? attended) =>
+        new Provenance(actor, origin, conversation, Provenance.ParseAttended(attended)).Normalized();
+
     public static void MapWatchdog(this WebApplication app)
     {
         // Unified ecosystem health probe — one `/health` everywhere (PLAN §5). This carries
@@ -75,12 +86,15 @@ internal static class ControlEndpoints
         // either direction. It is a QUERY rather than a header or a body field for the same reason the
         // status code carries the refusal — the caller that needs it is a curl invocation.
         //
-        // `?origin=` names the surface or leaf that asked. It reaches this daemon's own log and nothing
-        // else: a start is announced by the kgsm command layer with the asker's provenance, and a second
-        // event from here would put one bring-up in the audit trail twice under two different authors.
-        app.MapPost("/start/{name}", async (string name, string? force, string? origin, InstanceSupervisor sup, CancellationToken ct) =>
+        // `?actor=`, `?origin=`, `?conversation=` and `?attended=` are the asker's provenance, on every
+        // action that is somebody's to ask (start, stop, restart, maintenance). A start reaches this
+        // daemon's own log and the firewall request it makes; it writes no line of its own, because a
+        // start is announced by the kgsm command layer with the asker's provenance, and a second event
+        // from here would put one bring-up in the audit trail twice under two different authors. A
+        // request that names nobody is this daemon's own.
+        app.MapPost("/start/{name}", async (string name, string? force, string? actor, string? origin, string? conversation, string? attended, InstanceSupervisor sup, CancellationToken ct) =>
         {
-            var result = await sup.StartAsync(name, ct, IsTrue(force), origin ?? string.Empty);
+            var result = await sup.StartAsync(name, ct, IsTrue(force), Caller(actor, origin, conversation, attended));
             return Results.Json(result, WatchdogJsonContext.Default.ActionResult,
                 statusCode: StatusFor(result));
         });
@@ -91,26 +105,25 @@ internal static class ControlEndpoints
         // abort the stop mid-drain, leaving the instance killed but still tabled as Running, which the
         // crash path then read as a crash and restarted: the operator's stop became a start. Once a stop
         // begins it runs to completion; its internal waits are individually bounded, so it cannot hang.
-        app.MapPost("/stop/{name}", async (string name, string? origin, InstanceSupervisor sup) =>
+        app.MapPost("/stop/{name}", async (string name, string? actor, string? origin, string? conversation, string? attended, InstanceSupervisor sup) =>
         {
-            var result = await sup.StopAsync(name, CancellationToken.None, origin ?? string.Empty);
+            var result = await sup.StopAsync(name, CancellationToken.None, Caller(actor, origin, conversation, attended));
             return Results.Json(result, WatchdogJsonContext.Default.ActionResult,
                 statusCode: result.Ok ? StatusCodes.Status200OK : StatusCodes.Status409Conflict);
         });
 
-        // Atomic restart (stop → drain → start) with caller provenance. The `origin` query (optional,
-        // default "scheduler") names the REQUESTING LEAF — kgsm-scheduler's scheduled restart is the one
-        // caller — and the emitted instance-restarted is attributed to it, so the audit trail names the
-        // leaf that asked rather than this daemon. The query key stays `origin` because that is what
-        // the watchdog client's IWatchdogClient.RestartAsync sends. Does NOT touch the crash streak — it routes
+        // Atomic restart (stop → drain → start) with caller provenance. The emitted instance-restarted and
+        // instance-restart-stopped are attributed to the asker (an assistant's conversation and attendance
+        // included), and so are the firewall requests its two halves make, so the audit trail names who
+        // asked rather than this daemon. Does NOT touch the crash streak — it routes
         // through StartAsync which resets it. Same three statuses as /start, for the same reason: its
         // start half runs the capacity check, so a restart can be refused for room — and that lands the
         // instance DOWN with the stop already done, which a caller reading a generic 409 would retry
         // into the identical refusal. Uncancellable for the same reason as /stop — it performs a full
         // graceful stop first, and an aborted one leaves the instance down but tabled.
-        app.MapPost("/restart/{name}", async (string name, string? origin, InstanceSupervisor sup) =>
+        app.MapPost("/restart/{name}", async (string name, string? actor, string? origin, string? conversation, string? attended, InstanceSupervisor sup) =>
         {
-            var result = await sup.RestartAsync(name, string.IsNullOrWhiteSpace(origin) ? "scheduler" : origin, CancellationToken.None);
+            var result = await sup.RestartAsync(name, Caller(actor, origin, conversation, attended), CancellationToken.None);
             return Results.Json(result, WatchdogJsonContext.Default.ActionResult,
                 statusCode: StatusFor(result));
         });
@@ -118,20 +131,20 @@ internal static class ControlEndpoints
         // Park and release, the lifecycle transition a leaf runs a multi-minute disruptive sequence
         // behind. The park drains the instance and leaves desired-state RUNNING, so crash-restart is
         // suppressed rather than switched off and a leaf that dies holding the park costs a maintenance
-        // window instead of a server — the daemon's own unpark timeout brings it back. `origin` names the
-        // REQUESTING LEAF and the emitted events are attributed to it as system:<origin>, exactly as
-        // /restart does: an autonomous leaf's action attributed to a person is a trap this ecosystem has
-        // fallen into before.
+        // window instead of a server — the daemon's own unpark timeout brings it back. The emitted events are
+        // attributed to the asker, exactly as /restart does: an autonomous leaf names itself
+        // (`system:<leaf>`, origin `system`), because its action attributed to a person is a trap this
+        // ecosystem has fallen into before.
         //
         // Two statuses only, and a capacity refusal on the release rides in the body rather than as a
         // 507: the typed client reads the body on 200 and 409 and treats every other code as a transport
         // failure, so a third status here would reach a caller as an exception instead of an answer.
         // Uncancellable for the same reason as /stop — the park opens with a full graceful drain, and an
         // aborted one leaves the instance killed but still tabled as running.
-        app.MapPost("/maintenance/begin/{name}", async (string name, string? origin, InstanceSupervisor sup) =>
+        app.MapPost("/maintenance/begin/{name}", async (string name, string? actor, string? origin, string? conversation, string? attended, InstanceSupervisor sup) =>
         {
             var result = await sup.BeginMaintenanceAsync(
-                name, string.IsNullOrWhiteSpace(origin) ? "scheduler" : origin, CancellationToken.None);
+                name, Caller(actor, origin, conversation, attended), CancellationToken.None);
             return Results.Json(result, WatchdogJsonContext.Default.ActionResult,
                 statusCode: result.Ok ? StatusCodes.Status200OK : StatusCodes.Status409Conflict);
         });
@@ -139,10 +152,10 @@ internal static class ControlEndpoints
         // Idempotent: releasing an instance that is not parked is a 200 no-op, so a leaf can call it
         // unconditionally whatever the work it parked for did. That is what makes "a window never leaves
         // a server down" a property of the primitive rather than of the caller remembering.
-        app.MapPost("/maintenance/end/{name}", async (string name, string? origin, InstanceSupervisor sup) =>
+        app.MapPost("/maintenance/end/{name}", async (string name, string? actor, string? origin, string? conversation, string? attended, InstanceSupervisor sup) =>
         {
             var result = await sup.EndMaintenanceAsync(
-                name, string.IsNullOrWhiteSpace(origin) ? "scheduler" : origin, CancellationToken.None);
+                name, Caller(actor, origin, conversation, attended), CancellationToken.None);
             return Results.Json(result, WatchdogJsonContext.Default.ActionResult,
                 statusCode: result.Ok ? StatusCodes.Status200OK : StatusCodes.Status409Conflict);
         });

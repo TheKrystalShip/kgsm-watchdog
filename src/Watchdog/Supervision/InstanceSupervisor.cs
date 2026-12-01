@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using TheKrystalShip.KGSM.Core.Interfaces;
 using TheKrystalShip.KGSM.Core.Models;
 using TheKrystalShip.KGSM.Engine.Contracts.Blueprints;
+using TheKrystalShip.KGSM.Engine.Journal;
 using TheKrystalShip.KGSM.Watchdog.Cgroup;
 using TheKrystalShip.KGSM.Watchdog.Events;
 using TheKrystalShip.KGSM.Watchdog.Firewall;
@@ -136,12 +137,14 @@ internal sealed class InstanceSupervisor(
     /// instance still reserves what it declared, so the next one is judged against what this one is
     /// about to take.
     /// </param>
-    /// <param name="origin">
-    /// The surface or leaf that asked, carried on the wire as <c>?origin=</c> and written into this
-    /// daemon's own log. It attributes nothing: a start is announced by the kgsm command layer with the
-    /// asker's provenance, and a second event from here would put one bring-up in the trail twice.
+    /// <param name="caller">
+    /// Who asked, carried on the wire as the <c>actor</c>, <c>origin</c>, <c>conversation</c> and
+    /// <c>attended</c> queries. It reaches this daemon's own log and the host-firewall request the start
+    /// makes, so that line names who asked. It attributes no line of this daemon's: a start is announced by
+    /// the kgsm command layer with the asker's provenance, and a second event from here would put one
+    /// bring-up in the trail twice. Default is no caller, which is this daemon's own supervision.
     /// </param>
-    public async Task<ActionResult> StartAsync(string name, CancellationToken ct = default, bool force = false, string origin = "")
+    public async Task<ActionResult> StartAsync(string name, CancellationToken ct = default, bool force = false, Provenance caller = default)
     {
         if (!state.Ready)
             return new ActionResult(name, false, $"supervisor not ready: {state.Detail}");
@@ -223,8 +226,8 @@ internal sealed class InstanceSupervisor(
             si.LastReason = "started";
             _instances[name] = si;
             OpenPortForwarding(si.Spec); // fresh bring-up → open UPnP (fire-and-forget, best-effort)
-            OpenFirewallPorts(si.Spec);  // …and the host firewall rule, on the same edge
-            logger.LogInformation("started {Instance} (pid {Pid}, origin {Origin})", name, si.Current!.Pid, OriginText(origin));
+            OpenFirewallPorts(si.Spec, caller);  // …and the host firewall rule, on the same edge
+            logger.LogInformation("started {Instance} (pid {Pid}, origin {Origin})", name, si.Current!.Pid, OriginText(caller));
             return new ActionResult(name, true, $"started (pid {si.Current!.Pid})");
         }
         finally
@@ -248,11 +251,11 @@ internal sealed class InstanceSupervisor(
     /// </summary>
     /// <param name="name">The instance to stop.</param>
     /// <param name="ct">Cancels only up to the point the stop begins.</param>
-    /// <param name="origin">
-    /// The surface or leaf that asked, carried on the wire as <c>?origin=</c> and written into this
-    /// daemon's own log. It attributes nothing, for the same reason as <see cref="StartAsync"/>'s.
+    /// <param name="caller">
+    /// Who asked, as in <see cref="StartAsync"/>: it reaches this daemon's log and the host-firewall close
+    /// the stop requests, and attributes no line of this daemon's.
     /// </param>
-    public async Task<ActionResult> StopAsync(string name, CancellationToken ct = default, string origin = "")
+    public async Task<ActionResult> StopAsync(string name, CancellationToken ct = default, Provenance caller = default)
     {
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -290,7 +293,7 @@ internal sealed class InstanceSupervisor(
             ClosePortForwarding(si.Spec);
             // Same intent, host side: a stopped instance holds no open ports. Held across crash-restarts
             // (the rule is not what a crash breaks), so only this deliberate-stop edge closes it.
-            CloseFirewallPorts(si.Spec);
+            CloseFirewallPorts(si.Spec, caller);
 
             // No live handle. Either there genuinely is no process (RestartPending / Stopped / Failed —
             // just cancel and forget), or this is an ADOPTED-live instance: re-attached after a daemon
@@ -336,7 +339,7 @@ internal sealed class InstanceSupervisor(
             PersistSupervisionState(); // deliberate stop — drop this instance's persisted counters
             RecordRunEnd(si, RunRecord.Stopped, exit: null);
 
-            logger.LogInformation("stopped {Instance} (origin {Origin})", name, OriginText(origin));
+            logger.LogInformation("stopped {Instance} (origin {Origin})", name, OriginText(caller));
             return new ActionResult(name, true, stopReason);
         }
         finally
@@ -362,20 +365,18 @@ internal sealed class InstanceSupervisor(
     /// </summary>
     /// <param name="name">The instance to restart.</param>
     /// <param name="ct">Cancels the drain wait only — the graceful stop it opens with is uncancellable.</param>
-    /// <param name="requester">
-    /// The leaf that asked, which the emitted <c>instance-restarted</c> is ATTRIBUTED to (see
-    /// <see cref="ProvenanceActor"/>) — so the audit trail names the scheduler rather than this daemon.
-    /// The event's ORIGIN is <c>system</c>: origin is the surface a human drove, and a scheduled restart
-    /// has none. The wire spells this query parameter <c>origin</c>, which is what the
-    /// watchdog client's <c>RestartAsync</c> sends.
+    /// <param name="caller">
+    /// Who asked: the emitted <c>instance-restarted</c> and <c>instance-restart-stopped</c> carry its actor,
+    /// origin and, for an assistant's run, its conversation and attendance, and so do the firewall requests
+    /// the two halves make. A request that names nobody is this daemon's own and is attributed to it.
     /// </param>
-    public async Task<ActionResult> RestartAsync(string name, string requester = "scheduler", CancellationToken ct = default)
+    public async Task<ActionResult> RestartAsync(string name, Provenance caller = default, CancellationToken ct = default)
     {
         // Checked before the stop: a restart of a locked instance stops nothing.
         if (CheckTransferLock(name) is { } locked)
             return locked;
 
-        var stopResult = await StopAsync(name, ct).ConfigureAwait(false);
+        var stopResult = await StopAsync(name, ct, caller).ConfigureAwait(false);
         if (!stopResult.Ok)
             return new ActionResult(name, false, $"restart aborted — stop failed: {stopResult.Message}");
 
@@ -391,9 +392,9 @@ internal sealed class InstanceSupervisor(
         // instance as running for the whole shutdown. Attributed to the requester like the restart
         // itself. A step inside one operation, never instance-stopped — that one is the fact that
         // somebody stopped a server.
-        journal.Instance(EventRestartStopped, name, ProvenanceActor(requester));
+        journal.Instance(EventRestartStopped, name, caller);
 
-        var startResult = await StartAsync(name, ct).ConfigureAwait(false);
+        var startResult = await StartAsync(name, ct, false, caller).ConfigureAwait(false);
         if (!startResult.Ok)
         {
             // The refusal kind rides out with the restart's own result: the stop half succeeded, so the
@@ -408,10 +409,10 @@ internal sealed class InstanceSupervisor(
         // rather than as the watchdog's own crash recovery. Fire-and-forget, same posture as
         // EmitSystemEvent: a slow journal append must not stall the caller, and a dropped event is the
         // honest no-backfill boundary the consumer already accepts.
-        journal.Instance(EventRestarted, name, ProvenanceActor(requester));
+        journal.Instance(EventRestarted, name, caller);
 
-        logger.LogInformation("restarted {Instance} (requester={Requester})", name, requester);
-        return new ActionResult(name, true, $"restarted (requester={requester})");
+        logger.LogInformation("restarted {Instance} (requester={Requester})", name, Requester(caller));
+        return new ActionResult(name, true, $"restarted (requester={Requester(caller)})");
     }
 
     // ---- maintenance park --------------------------------------------------------------------
@@ -437,13 +438,12 @@ internal sealed class InstanceSupervisor(
     /// </para>
     /// </summary>
     /// <param name="name">The instance to park.</param>
-    /// <param name="origin">
-    /// The leaf that asked, which the emitted event is ATTRIBUTED to (see <see cref="ProvenanceActor"/>),
-    /// so the trail names the leaf rather than this daemon — and never a person, which is what an
-    /// unprefixed actor reads as downstream.
+    /// <param name="caller">
+    /// Who asked, which the emitted event is ATTRIBUTED to, so the trail names the caller rather than this
+    /// daemon: its actor, origin and, for an assistant's run, its conversation and attendance.
     /// </param>
     /// <param name="ct">Cancels only up to the point the drain begins.</param>
-    public async Task<ActionResult> BeginMaintenanceAsync(string name, string origin = "scheduler", CancellationToken ct = default)
+    public async Task<ActionResult> BeginMaintenanceAsync(string name, Provenance caller = default, CancellationToken ct = default)
     {
         // Read the spec OUTSIDE the gate (it shells out to the engine core and can be slow), and settle the
         // scope question from it: a container instance is Docker's, and there is no park to offer for
@@ -482,19 +482,19 @@ internal sealed class InstanceSupervisor(
             si.RunStartedAt = null;
             si.NextRestartAt = null;
             si.LastReason = drained
-                ? (signalled ? $"parked for maintenance ({origin}); stopped (SIGTERM)" : $"parked for maintenance ({origin})")
-                : $"parked for maintenance ({origin}); killed (timeout)";
+                ? (signalled ? $"parked for maintenance ({Requester(caller)}); stopped (SIGTERM)" : $"parked for maintenance ({Requester(caller)})")
+                : $"parked for maintenance ({Requester(caller)}); killed (timeout)";
             PersistSupervisionState();
             RecordRunEnd(si, RunRecord.Stopped, exit: null);
 
             // The instance is down inside one longer operation, said out loud and attributed to the leaf
             // that asked. Never instance-stopped — that one is the fact that somebody stopped a server,
             // and nobody did.
-            journal.Instance(EventRestartStopped, name, ProvenanceActor(origin));
+            journal.Instance(EventRestartStopped, name, caller);
 
             logger.LogInformation(
-                "parked {Instance} for maintenance (origin {Origin}); unparking by itself after {Minutes}min if nothing releases it",
-                name, OriginText(origin), options.MaintenanceMaxMinutes);
+                "parked {Instance} for maintenance (requester {Origin}); unparking by itself after {Minutes}min if nothing releases it",
+                name, Requester(caller), options.MaintenanceMaxMinutes);
             return new ActionResult(name, true, si.LastReason);
         }
         finally
@@ -517,9 +517,9 @@ internal sealed class InstanceSupervisor(
     /// which is what guarantees a maintenance sequence never leaves a server down.
     /// </summary>
     /// <param name="name">The instance to release.</param>
-    /// <param name="origin">The leaf that asked, attributed as in <see cref="BeginMaintenanceAsync"/>.</param>
+    /// <param name="caller">Who asked, attributed as in <see cref="BeginMaintenanceAsync"/>.</param>
     /// <param name="ct">Cancels only up to the point the release begins.</param>
-    public async Task<ActionResult> EndMaintenanceAsync(string name, string origin = "scheduler", CancellationToken ct = default)
+    public async Task<ActionResult> EndMaintenanceAsync(string name, Provenance caller = default, CancellationToken ct = default)
     {
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -527,7 +527,7 @@ internal sealed class InstanceSupervisor(
             if (!_instances.TryGetValue(name, out var si) || si.Phase != SupervisionPhase.Maintenance)
                 return new ActionResult(name, true, "not parked");
 
-            return Unpark(si, DateTime.UtcNow, ProvenanceActor(origin), $"released from maintenance ({origin})");
+            return Unpark(si, DateTime.UtcNow, caller, $"released from maintenance ({Requester(caller)})");
         }
         finally
         {
@@ -546,7 +546,7 @@ internal sealed class InstanceSupervisor(
     /// <see cref="SupervisionPhase.Maintenance"/> is the one phase the loop brings nothing out of.
     /// Always called under the gate.
     /// </remarks>
-    private ActionResult Unpark(SupervisedInstance si, DateTime now, string actor, string what)
+    private ActionResult Unpark(SupervisedInstance si, DateTime now, Provenance caller, string what)
     {
         string name = si.Name;
 
@@ -556,7 +556,7 @@ internal sealed class InstanceSupervisor(
             PersistSupervisionState();
             // The pair is one operation and the instance is back up: a park with work in its middle IS
             // the restart, so there is no second bounce to announce.
-            journal.Instance(EventRestarted, name, actor);
+            journal.Instance(EventRestarted, name, caller);
             logger.LogInformation("unparked {Instance}: {What} ({Reason})", name, what, reason);
             return new ActionResult(name, true, si.LastReason);
         }
@@ -1030,7 +1030,7 @@ internal sealed class InstanceSupervisor(
                 if (wasParked)
                 {
                     si.MaintenanceSince = null;
-                    Unpark(si, now, WatchdogJournal.ActorWatchdog, "unparked across a daemon restart");
+                    Unpark(si, now, default, "unparked across a daemon restart");
                     unparked++;
                     continue;
                 }
@@ -1088,7 +1088,7 @@ internal sealed class InstanceSupervisor(
         si.Restart.Restore(snap.ConsecutiveFailures, snap.GaveUp);
         _instances[name] = si;
 
-        Unpark(si, now, WatchdogJournal.ActorWatchdog, "unparked across a daemon restart");
+        Unpark(si, now, default, "unparked across a daemon restart");
         return true;
     }
 
@@ -1733,7 +1733,7 @@ internal sealed class InstanceSupervisor(
             si.Name, options.MaintenanceMaxMinutes);
         // This daemon decided it, so this daemon is who it is attributed to — the leaf that parked asked
         // for nothing of the sort, and naming it here would put a decision in its trail it never made.
-        Unpark(si, now, WatchdogJournal.ActorWatchdog,
+        Unpark(si, now, default,
             $"unparked after {options.MaintenanceMaxMinutes}min with no release");
     }
 
@@ -2004,40 +2004,40 @@ internal sealed class InstanceSupervisor(
     /// as having done it. Journaling here as well would put one firewall edge in the trail twice, under
     /// two different authors.
     /// </remarks>
-    private void OpenFirewallPorts(InstanceSpec spec)
-        => AskAndForget("firewall open", spec,
-            () => firewall.OpenAsync(spec, WatchdogJournal.ActorWatchdog, OriginSystem));
+    private void OpenFirewallPorts(InstanceSpec spec, Provenance caller = default)
+    {
+        Provenance asker = Asker(caller);
+        AskAndForget("firewall open", spec, () => firewall.OpenAsync(spec, asker));
+    }
 
     /// <summary>
     /// Best-effort host-firewall close on a deliberate stop, releasing the ports the instance held.
     /// </summary>
     /// <remarks>Records nothing, for the same reason as <see cref="OpenFirewallPorts"/>.</remarks>
-    private void CloseFirewallPorts(InstanceSpec spec)
-        => AskAndForget("firewall close", spec,
-            () => firewall.CloseAsync(spec, WatchdogJournal.ActorWatchdog, OriginSystem));
+    private void CloseFirewallPorts(InstanceSpec spec, Provenance caller = default)
+    {
+        Provenance asker = Asker(caller);
+        AskAndForget("firewall close", spec, () => firewall.CloseAsync(spec, asker));
+    }
 
-    // This daemon's own identity is WatchdogJournal's to state; only the origin prefix for a
-    // requester-attributed actor is needed here.
+    /// <summary>
+    /// Who a firewall request names as having asked: the caller of the control request that caused it,
+    /// or this daemon itself (<c>system:watchdog</c>, origin <c>system</c>) when its own supervision did.
+    /// </summary>
+    private static Provenance Asker(Provenance caller) =>
+        caller.Actor is null && caller.Origin is null ? new Provenance(WatchdogJournal.ActorWatchdog, OriginSystem) : caller;
+
+    // This daemon's own identity is WatchdogJournal's to state.
     private const string OriginSystem = "system";
 
     /// <summary>
-    /// The actor for an action another leaf asked this daemon to take: the requester, in the
-    /// <c>provider:name</c> form every consumer parses. A requester that already names its identity
-    /// source is passed through untouched; a bare leaf name (what every caller sends) is stamped
-    /// <c>system:&lt;name&gt;</c>, because an unprefixed actor is read downstream as a person on the local
-    /// host. A blank requester is this daemon — the honest fallback, never an invented name.
+    /// How a caller reads in this daemon's log and in a result's message: its actor, else its origin, else
+    /// <c>unnamed</c>. A name is never invented.
     /// </summary>
-    /// <summary>
-    /// How a caller's origin reads in this daemon's log. A caller that named itself is named; one that
-    /// did not is <c>unnamed</c>, never a guess at which surface it might have been.
-    /// </summary>
-    private static string OriginText(string origin) =>
-        string.IsNullOrWhiteSpace(origin) ? "unnamed" : origin;
+    private static string Requester(Provenance caller) =>
+        caller.Actor ?? caller.Origin ?? "unnamed";
 
-    private static string ProvenanceActor(string requester) =>
-        string.IsNullOrWhiteSpace(requester) ? WatchdogJournal.ActorWatchdog
-            : requester.Contains(':') ? requester
-            : $"{OriginSystem}:{requester}";
+    private static string OriginText(Provenance caller) => caller.Origin ?? "unnamed";
 
     /// <summary>
     /// Snapshot every supervised instance's restart bookkeeping (streak, give-up latch, phase, timing,

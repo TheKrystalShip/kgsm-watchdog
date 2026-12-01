@@ -174,7 +174,9 @@ public sealed class FirewallPortsServiceTests
     /// </summary>
     internal sealed class FakeFirewall : IFirewallService
     {
-        internal sealed record Call(string Verb, string Instance, string[] Ports, string? Actor, string? Origin);
+        internal sealed record Call(
+            string Verb, string Instance, string[] Ports, string? Actor, string? Origin,
+            string? Conversation = null, bool? Attended = null);
 
         public List<Call> Calls { get; } = [];
         public FirewallActionResult Next { get; set; } = new() { Ok = true, Outcome = FirewallOutcome.Applied };
@@ -182,21 +184,22 @@ public sealed class FirewallPortsServiceTests
 
         public Task<FirewallActionResult> EnsureOpenAsync(
             string instanceName, IReadOnlyList<PortDto> ports, string? actor = null,
-            string? origin = null, CancellationToken cancellationToken = default)
+            string? origin = null, string? conversation = null, bool? attended = null,
+            CancellationToken cancellationToken = default)
         {
             if (Throw is not null) throw Throw;
             Calls.Add(new Call("ensure-open", instanceName,
                 [.. ports.Select(p => p.Start == p.End ? $"{p.Start}/{p.Protocol}" : $"{p.Start}:{p.End}/{p.Protocol}")],
-                actor, origin));
+                actor, origin, conversation, attended));
             return Task.FromResult(Next);
         }
 
         public Task<FirewallActionResult> RemoveAsync(
             string instanceName, string? actor = null, string? origin = null,
-            CancellationToken cancellationToken = default)
+            string? conversation = null, bool? attended = null, CancellationToken cancellationToken = default)
         {
             if (Throw is not null) throw Throw;
-            Calls.Add(new Call("remove", instanceName, [], actor, origin));
+            Calls.Add(new Call("remove", instanceName, [], actor, origin, conversation, attended));
             return Task.FromResult(Next);
         }
 

@@ -76,8 +76,8 @@ curl --unix-socket $S http://x/status/my-server
 curl --unix-socket $S http://x/list
 curl --unix-socket $S http://x/memory-gate   # the admission gate's settings: {"enabled":true,"headroomMb":1024}
 curl --unix-socket $S -X POST http://x/stop/my-server
-curl --unix-socket $S -X POST 'http://x/maintenance/begin/my-server?origin=scheduler'  # park it
-curl --unix-socket $S -X POST 'http://x/maintenance/end/my-server?origin=scheduler'    # and release it
+curl --unix-socket $S -X POST 'http://x/maintenance/begin/my-server?actor=system:scheduler&origin=system'  # park it
+curl --unix-socket $S -X POST 'http://x/maintenance/end/my-server?actor=system:scheduler&origin=system'    # and release it
 ```
 
 A **park** is the transition a leaf runs disruptive work behind — an update, or a backup that needs a

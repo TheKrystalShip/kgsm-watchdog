@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-01
+
+### Added — every line an action causes carries the caller's run (`TheKrystalShip.KGSM.Watchdog.Client` 2.0.0)
+
+`WatchdogCaller(Actor, Origin, Conversation, Attended)` replaces the origin string on `StartAsync`, `StopAsync`,
+`RestartAsync`, `BeginMaintenanceAsync` and `EndMaintenanceAsync`, and travels as the `actor`, `origin`,
+`conversation` and `attended` query parameters of the control surface. The daemon stamps them on the lines the
+action journals and on the firewall calls it makes (`TheKrystalShip.KGSM.Firewall.Contracts` 1.6.0,
+`TheKrystalShip.KGSM.Journal` 3.2.0, `TheKrystalShip.KGSM.Engine` 4.1.0). The run is kept only beside origin
+`assistant`. A caller that passes nothing records a real null.
+
 ## [2.0.1] - 2026-11-27
 
 ### Fixed — applying a setting reports the restart that happened

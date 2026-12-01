@@ -14,7 +14,7 @@ above. There is no TCP port.
 S=/run/kgsm-watchdog/control.sock
 curl --unix-socket $S http://x/health            # readiness: 200 ready / 503 + {ready,detail}
 curl --unix-socket $S -X POST http://x/start/my-server   # 200 started / 507 no room / 409 failed
-curl --unix-socket $S -X POST 'http://x/maintenance/begin/my-server?origin=scheduler'  # park / release
+curl --unix-socket $S -X POST 'http://x/maintenance/begin/my-server?actor=system:scheduler&origin=system'  # park / release
 curl --unix-socket $S http://x/status/my-server  # also /list, /stop/{n}, /version
 curl --unix-socket $S http://x/players           # every instance: its detection and who is connected
 ```
@@ -30,7 +30,7 @@ curl --unix-socket $S http://x/players           # every instance: its detection
   `IInstanceService.GetInstanceConfigValue` on every call and never cached. `InstanceSupervisor.StartAsync`
   checks it before taking its gate and `RestartAsync` before its stop, so a restart of a locked instance
   stops nothing. A config the engine cannot read is a plain failure (`409`, no refusal), never a pass.
-- `POST /maintenance/begin|end/{name}?origin=<leaf>` is the park a leaf runs disruptive work behind: the
+- `POST /maintenance/begin|end/{name}` (with the caller's `actor`, `origin`, `conversation` and `attended`, as on start, stop and restart) is the park a leaf runs disruptive work behind: the
   normal graceful drain with desired-state left `running`. Crash-restart is suppressed by the phase
   (`maintenance`), and the failure streak and give-up latch come out as they went in. The work happens
   between the two calls and never inside the supervisor's gate. `Watchdog__MaintenanceMaxMinutes`

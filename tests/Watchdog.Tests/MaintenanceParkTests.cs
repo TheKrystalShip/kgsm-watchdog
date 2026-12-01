@@ -3,12 +3,15 @@ using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
 using TheKrystalShip.KGSM.Core.Models;
 using TheKrystalShip.KGSM.Engine.Contracts.Blueprints;
+using TheKrystalShip.KGSM.Engine.Journal;
 using TheKrystalShip.KGSM.Watchdog.Cgroup;
+using TheKrystalShip.KGSM.Watchdog.Control;
 using TheKrystalShip.KGSM.Watchdog.Events;
 using TheKrystalShip.KGSM.Watchdog.Firewall;
 using TheKrystalShip.KGSM.Watchdog.Model;
 using TheKrystalShip.KGSM.Watchdog.PortForwarding;
 using TheKrystalShip.KGSM.Watchdog.Supervision;
+using TheKrystalShip.Testing;
 
 namespace TheKrystalShip.KGSM.Watchdog.Tests;
 
@@ -37,7 +40,7 @@ public sealed class MaintenanceParkTests
         Adopt(supervisor, spec.Name, consecutiveFailures: 0);
         LiveCgroup(cgroup, spec.Name);
 
-        var result = await supervisor.BeginMaintenanceAsync(spec.Name, "scheduler");
+        var result = await supervisor.BeginMaintenanceAsync(spec.Name, Scheduler);
 
         Assert.True(result.Ok, result.Message);
         var state = Single(supervisor);
@@ -55,14 +58,103 @@ public sealed class MaintenanceParkTests
         Adopt(supervisor, spec.Name, consecutiveFailures: 0);
         LiveCgroup(cgroup, spec.Name);
 
-        await supervisor.BeginMaintenanceAsync(spec.Name, "scheduler");
+        await supervisor.BeginMaintenanceAsync(spec.Name, Scheduler);
 
         var recorded = Assert.Single(events.Recorded);
         Assert.Equal("server.restart.stopped", recorded.Type);
         // An unprefixed actor reads downstream as a person on the local host, which is what a leaf's
         // own action must never be recorded as.
         Assert.Equal("system:scheduler", recorded.Actor);
+        Assert.Equal("system", recorded.Origin);
+        Assert.Null(recorded.Conversation);
     }
+
+    [Fact]
+    public async Task Park_an_assistant_asked_for_carries_its_run()
+    {
+        var events = new RecordingJournal();
+        var spec = SpecFor("assistants");
+        var supervisor = NewSupervisor(events, spec, out string cgroup);
+        Adopt(supervisor, spec.Name, consecutiveFailures: 0);
+        LiveCgroup(cgroup, spec.Name);
+
+        await supervisor.BeginMaintenanceAsync(spec.Name, new Provenance("local:claude", "assistant", "conv-1", false));
+
+        var recorded = Assert.Single(events.Recorded);
+        Assert.Equal("local:claude", recorded.Actor);
+        Assert.Equal("assistant", recorded.Origin);
+        Assert.Equal("conv-1", recorded.Conversation);
+        Assert.Equal(false, recorded.Attended);
+    }
+
+    [Fact]
+    public async Task Park_nobody_asked_for_is_the_daemons_own()
+    {
+        var events = new RecordingJournal();
+        var spec = SpecFor("own");
+        var supervisor = NewSupervisor(events, spec, out string cgroup);
+        Adopt(supervisor, spec.Name, consecutiveFailures: 0);
+        LiveCgroup(cgroup, spec.Name);
+
+        await supervisor.BeginMaintenanceAsync(spec.Name);
+
+        var recorded = Assert.Single(events.Recorded);
+        Assert.Equal(WatchdogJournal.ActorWatchdog, recorded.Actor);
+        Assert.Null(recorded.Conversation);
+    }
+
+    [Fact]
+    public async Task A_stop_an_assistant_asked_for_hands_its_run_to_the_firewall_request()
+    {
+        var events = new RecordingJournal();
+        var firewall = new FirewallPortsServiceTests.FakeFirewall();
+        var spec = SpecFor("closing");
+        spec.EnableFirewallManagement = true;
+        var supervisor = NewSupervisor(events, spec, out _, firewall: firewall);
+        Adopt(supervisor, spec.Name, consecutiveFailures: 0);
+
+        await supervisor.StopAsync(spec.Name, default, new Provenance("local:claude", "assistant", "conv-2", true));
+
+        await Eventually.Holds(() => firewall.Calls.Count == 1, "the firewall is asked to close");
+        var call = firewall.Calls[0];
+        Assert.Equal(("remove", "local:claude", "assistant", "conv-2", (bool?)true),
+            (call.Verb, call.Actor, call.Origin, call.Conversation, call.Attended));
+    }
+
+    [Fact]
+    public async Task A_stop_nobody_asked_for_is_the_daemons_own_request_to_the_firewall()
+    {
+        var events = new RecordingJournal();
+        var firewall = new FirewallPortsServiceTests.FakeFirewall();
+        var spec = SpecFor("own-close");
+        spec.EnableFirewallManagement = true;
+        var supervisor = NewSupervisor(events, spec, out _, firewall: firewall);
+        Adopt(supervisor, spec.Name, consecutiveFailures: 0);
+
+        await supervisor.StopAsync(spec.Name);
+
+        await Eventually.Holds(() => firewall.Calls.Count == 1, "the firewall is asked to close");
+        var call = firewall.Calls[0];
+        Assert.Equal((WatchdogJournal.ActorWatchdog, "system", (string?)null),
+            (call.Actor, call.Origin, call.Conversation));
+    }
+
+    [Theory]
+    [InlineData("local:claude", "assistant", "conv-1", "true", "local:claude", "assistant", "conv-1", true)]
+    [InlineData("local:claude", "ui", "conv-1", "true", "local:claude", "ui", null, null)]
+    [InlineData("claude", "assistant", "two words", "maybe", null, "assistant", null, null)]
+    [InlineData(null, null, null, null, null, null, null, null)]
+    public void TheControlRequest_NamesItsCaller_AsTheEnvelopeAllows(
+        string? actor, string? origin, string? conversation, string? attended,
+        string? wantActor, string? wantOrigin, string? wantConversation, bool? wantAttended)
+    {
+        Provenance caller = ControlEndpoints.Caller(actor, origin, conversation, attended);
+
+        Assert.Equal((wantActor, wantOrigin, wantConversation, wantAttended),
+            (caller.Actor, caller.Origin, caller.Conversation, caller.Attended));
+    }
+
+    private static readonly Provenance Scheduler = new("system:scheduler", "system");
 
     [Fact]
     public async Task A_parked_instance_is_not_crash_restarted()
@@ -73,7 +165,7 @@ public sealed class MaintenanceParkTests
         Adopt(supervisor, spec.Name, consecutiveFailures: 2);
         LiveCgroup(cgroup, spec.Name);
 
-        await supervisor.BeginMaintenanceAsync(spec.Name, "scheduler");
+        await supervisor.BeginMaintenanceAsync(spec.Name, Scheduler);
         for (int i = 0; i < 3; i++)
             supervisor.Reconcile();
 
@@ -94,7 +186,7 @@ public sealed class MaintenanceParkTests
         spec.Runtime = BlueprintRuntime.Container;
         var supervisor = NewSupervisor(events, spec, out _);
 
-        var result = await supervisor.BeginMaintenanceAsync(spec.Name, "scheduler");
+        var result = await supervisor.BeginMaintenanceAsync(spec.Name, Scheduler);
 
         Assert.False(result.Ok);
         Assert.Contains("out of scope", result.Message, StringComparison.Ordinal);
@@ -109,8 +201,8 @@ public sealed class MaintenanceParkTests
         Adopt(supervisor, spec.Name, consecutiveFailures: 0);
         LiveCgroup(cgroup, spec.Name);
 
-        await supervisor.BeginMaintenanceAsync(spec.Name, "scheduler");
-        var second = await supervisor.BeginMaintenanceAsync(spec.Name, "scheduler");
+        await supervisor.BeginMaintenanceAsync(spec.Name, Scheduler);
+        var second = await supervisor.BeginMaintenanceAsync(spec.Name, Scheduler);
 
         Assert.False(second.Ok);
         Assert.Contains("already parked", second.Message, StringComparison.Ordinal);
@@ -125,7 +217,7 @@ public sealed class MaintenanceParkTests
         var supervisor = NewSupervisor(events, spec, out _);
         Adopt(supervisor, spec.Name, consecutiveFailures: 0); // tabled, but its cgroup was never live
 
-        var result = await supervisor.BeginMaintenanceAsync(spec.Name, "scheduler");
+        var result = await supervisor.BeginMaintenanceAsync(spec.Name, Scheduler);
 
         // The release respawns whatever was parked, so parking something that is down would turn
         // somebody else's stop into a start.
@@ -140,7 +232,7 @@ public sealed class MaintenanceParkTests
         var spec = SpecFor("never-parked");
         var supervisor = NewSupervisor(events, spec, out _);
 
-        var result = await supervisor.EndMaintenanceAsync(spec.Name, "scheduler");
+        var result = await supervisor.EndMaintenanceAsync(spec.Name, Scheduler);
 
         // A leaf calls this unconditionally whatever the work it parked for did.
         Assert.True(result.Ok);
@@ -157,8 +249,8 @@ public sealed class MaintenanceParkTests
         Adopt(supervisor, spec.Name, consecutiveFailures: 3);
         LiveCgroup(cgroup, spec.Name);
 
-        await supervisor.BeginMaintenanceAsync(spec.Name, "scheduler");
-        await supervisor.EndMaintenanceAsync(spec.Name, "scheduler");
+        await supervisor.BeginMaintenanceAsync(spec.Name, Scheduler);
+        await supervisor.EndMaintenanceAsync(spec.Name, Scheduler);
 
         // A start would have cleared this; coming out of a park with a crash history the instance never
         // earned is what the release exists to avoid.
@@ -178,7 +270,7 @@ public sealed class MaintenanceParkTests
         Adopt(supervisor, spec.Name, consecutiveFailures: 0);
         LiveCgroup(cgroup, spec.Name);
 
-        await supervisor.BeginMaintenanceAsync(spec.Name, "scheduler");
+        await supervisor.BeginMaintenanceAsync(spec.Name, Scheduler);
         Assert.Equal("maintenance", Single(supervisor).Phase);
 
         supervisor.Reconcile();
@@ -282,7 +374,8 @@ public sealed class MaintenanceParkTests
         InstanceSpec spec,
         out string cgroupBase,
         int maintenanceMaxMinutes = 60,
-        InstanceRestartState? persisted = null)
+        InstanceRestartState? persisted = null,
+        FirewallPortsServiceTests.FakeFirewall? firewall = null)
     {
         var options = new WatchdogOptions
         {
@@ -316,7 +409,7 @@ public sealed class MaintenanceParkTests
             events.Lifecycle,
             TestUpnp.Service(),
             new FirewallPortsService(
-                new FirewallPortsServiceTests.FakeFirewall(), NullLogger<FirewallPortsService>.Instance),
+                firewall ?? new FirewallPortsServiceTests.FakeFirewall(), NullLogger<FirewallPortsService>.Instance),
             TestState.Sessions(),
             TestMemoryGate.Disabled(),
             options,

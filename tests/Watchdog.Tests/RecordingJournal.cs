@@ -74,7 +74,10 @@ public sealed class RecordingJournal
     /// <param name="Actor">The actor stamped on it.</param>
     /// <param name="Origin">The origin stamped on it.</param>
     /// <param name="Data">The payload, parsed back from exactly what was written.</param>
-    public sealed record RecordedEvent(string Type, string? Actor, string? Origin, JsonElement Data)
+    /// <param name="Conversation">The assistant conversation handed to the writer, or null.</param>
+    /// <param name="Attended">The attendance handed to the writer, or null.</param>
+    public sealed record RecordedEvent(
+        string Type, string? Actor, string? Origin, JsonElement Data, string? Conversation = null, bool? Attended = null)
     {
         /// <summary>A payload string property, or null when it is absent or JSON null.</summary>
         public string? String(string property)
@@ -96,9 +99,9 @@ public sealed class RecordingJournal
         public ValueTask<bool> AppendAsync(
             EventName eventType, JsonElement data, string? actor = null, string? origin = null,
             EventSeverity? severity = null, EventOutcome? outcome = null, string? summary = null,
-            CancellationToken token = default)
+            CancellationToken token = default, string? conversation = null, bool? attended = null)
         {
-            Recorded.Add(new RecordedEvent(eventType, actor, origin, data.Clone()));
+            Recorded.Add(new RecordedEvent(eventType, actor, origin, data.Clone(), conversation, attended));
             return ValueTask.FromResult(true);
         }
     }

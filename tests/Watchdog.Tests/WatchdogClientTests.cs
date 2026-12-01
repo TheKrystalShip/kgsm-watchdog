@@ -37,15 +37,15 @@ public sealed class WatchdogClientTests : IAsyncLifetime
             name == "factorio-a" ? Results.Json(running, JsonCamel) : Results.StatusCode(404));
         _app.MapGet("/list", () => Results.Json(new[] { running }, JsonCamel));
         _app.MapGet("/enabled", () => Results.Json(new[] { "factorio-a" }, JsonCamel));
-        _app.MapPost("/start/{name}", (string name, string? force, string? origin) =>
+        _app.MapPost("/start/{name}", (string name, string? force, string? actor, string? origin, string? conversation, string? attended) =>
             force == "true"
-                ? Results.Json(new ActionResult(name, true, $"started by {origin}"), JsonCamel)
+                ? Results.Json(new ActionResult(name, true, $"started by {actor}|{origin}|{conversation}|{attended}"), JsonCamel)
                 : Results.Json(new ActionResult(name, false, "no room", ActionRefusal.NoRoom), JsonCamel, statusCode: 507));
         _app.MapDelete("/instance/{name}", (string name) =>
             Results.Json(new ActionResult(name, false, "still running"), JsonCamel, statusCode: 409));
 
-        _app.MapPost("/maintenance/begin/{name}", (string name, string? origin) =>
-            Results.Json(new ActionResult(name, true, $"parked by {origin}"), JsonCamel));
+        _app.MapPost("/maintenance/begin/{name}", (string name, string? actor, string? origin) =>
+            Results.Json(new ActionResult(name, true, $"parked by {actor}|{origin}"), JsonCamel));
         _app.MapPost("/set-cpu-priority/{name}/{priority}", (string name, string priority) =>
             Results.Json(new ActionResult(name, true, priority), JsonCamel));
         _app.MapGet("/console/{name}/runs", (string name) =>
@@ -138,12 +138,14 @@ public sealed class WatchdogClientTests : IAsyncLifetime
         using var client = new WatchdogClient(SocketPath);
 
         ActionResult refused = await client.StartAsync("factorio-a", cancellationToken: CancellationToken.None);
-        ActionResult forced = await client.StartAsync("factorio-a", force: true, origin: "cli", cancellationToken: CancellationToken.None);
+        ActionResult forced = await client.StartAsync("factorio-a", force: true,
+            caller: new WatchdogCaller("local:claude", "assistant", "conv-1", false), cancellationToken: CancellationToken.None);
 
         Assert.False(refused.Ok);
         Assert.Equal(ActionRefusal.NoRoom, refused.Refusal);
         Assert.True(forced.Ok);
-        Assert.Equal("started by cli", forced.Message);
+        // The caller's whole provenance travels, each half as its own query parameter.
+        Assert.Equal("started by local:claude|assistant|conv-1|false", forced.Message);
     }
 
     [Fact]
@@ -170,7 +172,8 @@ public sealed class WatchdogClientTests : IAsyncLifetime
     {
         using var client = new WatchdogClient(SocketPath);
 
-        Assert.Equal("parked by scheduler", (await client.BeginMaintenanceAsync("factorio-a", "scheduler")).Message);
+        Assert.Equal("parked by system:scheduler|system",
+            (await client.BeginMaintenanceAsync("factorio-a", new WatchdogCaller("system:scheduler", "system"))).Message);
         Assert.Equal("low", (await client.SetCpuPriorityAsync("factorio-a", "low")).Message);
     }
 

@@ -32,13 +32,13 @@ public interface IWatchdogClient : IDisposable
     Task<WatchdogVersionInfo> VersionAsync(CancellationToken cancellationToken = default);
 
     /// <summary>Starts an instance. A capacity refusal is an answer: <see cref="ActionResult.Refusal"/> is <see cref="ActionRefusal.NoRoom"/>.</summary>
-    Task<ActionResult> StartAsync(string instance, bool force = false, string? origin = null, CancellationToken cancellationToken = default);
+    Task<ActionResult> StartAsync(string instance, bool force = false, WatchdogCaller? caller = null, CancellationToken cancellationToken = default);
 
     /// <summary>Stops an instance gracefully; the daemon drains for the instance's stop timeout before it kills.</summary>
-    Task<ActionResult> StopAsync(string instance, string? origin = null, CancellationToken cancellationToken = default);
+    Task<ActionResult> StopAsync(string instance, WatchdogCaller? caller = null, CancellationToken cancellationToken = default);
 
     /// <summary>Restarts an instance as one transition.</summary>
-    Task<ActionResult> RestartAsync(string instance, string? origin = null, CancellationToken cancellationToken = default);
+    Task<ActionResult> RestartAsync(string instance, WatchdogCaller? caller = null, CancellationToken cancellationToken = default);
 
     /// <summary>Adds an instance to the boot-autostart set.</summary>
     Task<ActionResult> EnableAsync(string instance, CancellationToken cancellationToken = default);
@@ -53,10 +53,10 @@ public interface IWatchdogClient : IDisposable
     Task<ActionResult> SetCpuPriorityAsync(string instance, string priority, CancellationToken cancellationToken = default);
 
     /// <summary>Parks an instance for maintenance: deliberately down, crash-restart suppressed.</summary>
-    Task<ActionResult> BeginMaintenanceAsync(string instance, string? origin = null, CancellationToken cancellationToken = default);
+    Task<ActionResult> BeginMaintenanceAsync(string instance, WatchdogCaller? caller = null, CancellationToken cancellationToken = default);
 
     /// <summary>Ends an instance's maintenance.</summary>
-    Task<ActionResult> EndMaintenanceAsync(string instance, string? origin = null, CancellationToken cancellationToken = default);
+    Task<ActionResult> EndMaintenanceAsync(string instance, WatchdogCaller? caller = null, CancellationToken cancellationToken = default);
 
     /// <summary>The runs of an instance's console, newest first; empty when it has no console.</summary>
     Task<IReadOnlyList<ConsoleRun>> ConsoleRunsAsync(string instance, CancellationToken cancellationToken = default);

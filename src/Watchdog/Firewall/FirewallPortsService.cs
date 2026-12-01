@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging;
+using TheKrystalShip.KGSM.Engine.Journal;
 using TheKrystalShip.KGSM.Firewall.Contracts;
 using TheKrystalShip.KGSM.Core.Models;
 
@@ -53,11 +54,12 @@ internal sealed class FirewallPortsService(IFirewallService firewall, ILogger<Fi
     /// <remarks>
     /// The outcome is returned for logging and for the caller to reason about, NOT so it can record the
     /// edge: kgsm-firewall performs the change and writes its own <c>instance_ports_opened</c> line.
-    /// <paramref name="actor"/> and <paramref name="origin"/> ride along so that record can say who
-    /// asked — the authority repeats the claim and cannot check it, which is why it must come from here.
+    /// <paramref name="caller"/> rides along so that record can say who asked, an assistant's conversation
+    /// and attendance included — the authority repeats the claim and cannot check it, which is why it must
+    /// come from here.
     /// </remarks>
     public async Task<FirewallPortsOutcome> OpenAsync(
-        InstanceSpec instance, string? actor = null, string? origin = null, CancellationToken ct = default)
+        InstanceSpec instance, Provenance caller = default, CancellationToken ct = default)
     {
         // Per-instance gate, the mirror of UPnP's enable_port_forwarding check. Disabled is the operator
         // saying "do not manage this instance's firewall", which a bring-up must not override.
@@ -75,7 +77,7 @@ internal sealed class FirewallPortsService(IFirewallService firewall, ILogger<Fi
 
         return await InvokeAsync(
             "open", instance.Name,
-            () => firewall.EnsureOpenAsync(instance.Name, [.. instance.Ports.Select(p => new PortDto(p.Start, p.End, p.Protocol))], actor, origin, ct)).ConfigureAwait(false);
+            () => firewall.EnsureOpenAsync(instance.Name, [.. instance.Ports.Select(p => new PortDto(p.Start, p.End, p.Protocol))], caller.Actor, caller.Origin, caller.Conversation, caller.Attended, ct)).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -84,14 +86,14 @@ internal sealed class FirewallPortsService(IFirewallService firewall, ILogger<Fi
     /// ownership tag, so it cleans up correctly even for an instance whose declared ports have changed.
     /// </summary>
     public async Task<FirewallPortsOutcome> CloseAsync(
-        InstanceSpec instance, string? actor = null, string? origin = null, CancellationToken ct = default)
+        InstanceSpec instance, Provenance caller = default, CancellationToken ct = default)
     {
         if (!instance.EnableFirewallManagement)
             return FirewallPortsOutcome.Skipped;
 
         return await InvokeAsync(
             "close", instance.Name,
-            () => firewall.RemoveAsync(instance.Name, actor, origin, ct)).ConfigureAwait(false);
+            () => firewall.RemoveAsync(instance.Name, caller.Actor, caller.Origin, caller.Conversation, caller.Attended, ct)).ConfigureAwait(false);
     }
 
     /// <summary>

@@ -126,17 +126,17 @@ public sealed class WatchdogClient : IWatchdogClient
 
     /// <summary>Starts an instance. A capacity refusal is an answer: <see cref="ActionResult.Refusal"/> is <see cref="ActionRefusal.NoRoom"/>.</summary>
     /// <param name="force">A person's override of the memory admission check.</param>
-    /// <param name="origin">The surface that asked; it reaches the daemon's own log.</param>
-    public Task<ActionResult> StartAsync(string instance, bool force = false, string? origin = null, CancellationToken cancellationToken = default) =>
-        ActAsync(HttpMethod.Post, $"start/{Escape(instance)}{Query(("force", force ? "true" : null), ("origin", origin))}", cancellationToken);
+    /// <param name="caller">Who asked; the daemon passes it to the firewall requests the start makes.</param>
+    public Task<ActionResult> StartAsync(string instance, bool force = false, WatchdogCaller? caller = null, CancellationToken cancellationToken = default) =>
+        ActAsync(HttpMethod.Post, $"start/{Escape(instance)}{Query(caller, force)}", cancellationToken);
 
     /// <summary>Stops an instance gracefully; the daemon drains for the instance's stop timeout before it kills.</summary>
-    public Task<ActionResult> StopAsync(string instance, string? origin = null, CancellationToken cancellationToken = default) =>
-        ActAsync(HttpMethod.Post, $"stop/{Escape(instance)}{Query(("origin", origin))}", cancellationToken);
+    public Task<ActionResult> StopAsync(string instance, WatchdogCaller? caller = null, CancellationToken cancellationToken = default) =>
+        ActAsync(HttpMethod.Post, $"stop/{Escape(instance)}{Query(caller)}", cancellationToken);
 
     /// <summary>Restarts an instance as one transition.</summary>
-    public Task<ActionResult> RestartAsync(string instance, string? origin = null, CancellationToken cancellationToken = default) =>
-        ActAsync(HttpMethod.Post, $"restart/{Escape(instance)}{Query(("origin", origin))}", cancellationToken);
+    public Task<ActionResult> RestartAsync(string instance, WatchdogCaller? caller = null, CancellationToken cancellationToken = default) =>
+        ActAsync(HttpMethod.Post, $"restart/{Escape(instance)}{Query(caller)}", cancellationToken);
 
     /// <summary>Adds an instance to the boot-autostart set.</summary>
     public Task<ActionResult> EnableAsync(string instance, CancellationToken cancellationToken = default) =>
@@ -155,12 +155,12 @@ public sealed class WatchdogClient : IWatchdogClient
         ActAsync(HttpMethod.Post, $"set-cpu-priority/{Escape(instance)}/{Escape(priority)}", cancellationToken);
 
     /// <inheritdoc />
-    public Task<ActionResult> BeginMaintenanceAsync(string instance, string? origin = null, CancellationToken cancellationToken = default) =>
-        ActAsync(HttpMethod.Post, $"maintenance/begin/{Escape(instance)}{Query(("origin", origin))}", cancellationToken);
+    public Task<ActionResult> BeginMaintenanceAsync(string instance, WatchdogCaller? caller = null, CancellationToken cancellationToken = default) =>
+        ActAsync(HttpMethod.Post, $"maintenance/begin/{Escape(instance)}{Query(caller)}", cancellationToken);
 
     /// <inheritdoc />
-    public Task<ActionResult> EndMaintenanceAsync(string instance, string? origin = null, CancellationToken cancellationToken = default) =>
-        ActAsync(HttpMethod.Post, $"maintenance/end/{Escape(instance)}{Query(("origin", origin))}", cancellationToken);
+    public Task<ActionResult> EndMaintenanceAsync(string instance, WatchdogCaller? caller = null, CancellationToken cancellationToken = default) =>
+        ActAsync(HttpMethod.Post, $"maintenance/end/{Escape(instance)}{Query(caller)}", cancellationToken);
 
     /// <inheritdoc />
     public async Task<IReadOnlyList<ConsoleRun>> ConsoleRunsAsync(string instance, CancellationToken cancellationToken = default)
@@ -343,6 +343,12 @@ public sealed class WatchdogClient : IWatchdogClient
     private static string Describe(Exception ex) => ex is HttpRequestException { InnerException: { } inner } ? inner.Message : ex.Message;
 
     private static string Escape(string instance) => Uri.EscapeDataString(instance);
+
+    private static string Query(WatchdogCaller? caller, bool force = false) =>
+        Query(
+            ("force", force ? "true" : null),
+            ("actor", caller?.Actor), ("origin", caller?.Origin), ("conversation", caller?.Conversation),
+            ("attended", caller?.Attended is { } attended ? (attended ? "true" : "false") : null));
 
     private static string Query(params (string Key, string? Value)[] pairs)
     {

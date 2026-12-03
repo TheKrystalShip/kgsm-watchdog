@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.2] - 2026-12-03
+
+### Fixed
+
+The release build runs on Ubuntu 24.04 and refuses a binary marked as needing more than the x86-64 baseline. 2.1.1 was built on Ubuntu 26.04, whose toolchain marks binaries as needing x86-64-v3, and a machine without AVX2 refused to run it ("CPU ISA level is lower than required").
+
 ## [2.1.1] - 2026-12-01
 
 ### Changed — the engine

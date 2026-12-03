@@ -19,7 +19,7 @@ env:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
 
@@ -59,6 +59,17 @@ jobs:
       - name: Publish
         run: dotnet publish src/Watchdog/Watchdog.csproj -c Release -r linux-x64 -o artifacts/publish
 
+      # A node's CPU may be any x86-64: a binary marked as needing a later ISA level (x86-64-v2 and up) is refused by
+      # the loader with "CPU ISA level is lower than required" on a machine without AVX2. The build machine's toolchain
+      # decides the marking, so it is checked, not assumed.
+      - name: The binary needs only the x86-64 baseline
+        run: |
+          needed="$(readelf -n artifacts/publish/kgsm-watchdog | sed -n 's/.*x86 ISA needed: //p')"
+          echo "x86 ISA needed: ${needed:-not marked}"
+          case "$needed" in
+            *v2*|*v3*|*v4*) echo "::error::artifacts/publish/kgsm-watchdog needs $needed; a node without it cannot run it"; exit 1 ;;
+          esac
+
       - name: Pack the stage, modes included
         run: tar -C artifacts/publish -cf stage.tar .
 
@@ -69,7 +80,7 @@ jobs:
           retention-days: 1
   package:
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     container: archlinux:base-devel
     steps:
       # The container has neither git nor node, and every JavaScript action needs node present in
